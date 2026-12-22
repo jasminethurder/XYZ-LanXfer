@@ -10,7 +10,7 @@ const filters = [
   ['未完成', it => it.state === 'error' || it.state === 'cancelled'],
 ];
 
-function Transfer({ it, actions }) {
+function Transfer({ it, actions, online }) {
   const { statusOf, perform, jump } = actions;
   const { pct, line } = statusOf(it);
   const sending = it.dir === 'out';
@@ -23,6 +23,8 @@ function Transfer({ it, actions }) {
   const button = active(it) ? ['cancel', I.x, '取消传输']
     : !done && sending ? ['retry', I.retry, '重新发送']
     : text ? ['copy', I.copy, '复制文字'] : ['reveal', I.reveal, '显示文件位置'];
+  const disabled = button[0] === 'retry' && !online;
+  const label = disabled ? '对方已离线，请上线后重试' : button[2];
   const name = text ? it.text : it.name;
   const meta = [(sending ? '发给 ' : '来自 ') + it.peerName, text ? '文字' : F.fmtSize(it.bytes),
     F.dayLabel(it.time) + ' ' + F.hhmm(it.time)];
@@ -39,7 +41,7 @@ function Transfer({ it, actions }) {
       <span>${done && it.stage !== 'onRelay' ? I.checkCircle() : it.state === 'error' ? I.alert() : null}${state}</span>
       ${running && it.speed ? html`<small>${F.fmtSize(it.speed)}/s</small>` : null}
     </div>
-    <button class="icon-btn" title=${button[2]} aria-label=${button[2]} onClick=${() => perform(button[0], it)}>${button[1]()}</button>
+    <button class="icon-btn" disabled=${disabled} title=${label} aria-label=${label} onClick=${() => perform(button[0], it)}>${button[1]()}</button>
   </div>`;
 }
 
@@ -57,7 +59,8 @@ export function Hub({ s, actions }) {
   const rows = all.filter(it => filters[filter][1](it) &&
     (!q || [it.name, it.origName, it.text, it.peerName].some(v => v?.toLowerCase().includes(q))));
   rows.sort((a, b) => Number(active(b)) - Number(active(a)) || b.time - a.time);
-  const peers = s.peers.length;
+  const online = new Set(s.peers.filter(p => p.route).map(p => p.id));
+  const peers = online.size;
   const stats = [
     ['今日发送', I.upload, F.fmtSize(volumes.out)],
     ['今日接收', I.download, F.fmtSize(volumes.in)],
@@ -69,9 +72,9 @@ export function Hub({ s, actions }) {
         <h1>拖入文件，选择设备</h1>
         <p>${peers ? '也可以发送文件夹、截图和剪贴板内容' : '在同一网络的另一台电脑上打开 XYZ LanXfer'}</p>
         <div>
-          <button class="btn primary" onClick=${() => actions.pick('files')}>${I.plus()}选择文件</button>
-          <button class="btn" onClick=${() => actions.pick('folder')}>${I.folder()}文件夹</button>
-          <button class="btn" onClick=${actions.clipboard}>${I.paste()}剪贴板</button>
+          <button class="btn primary" disabled=${!peers} onClick=${() => actions.pick('files')}>${I.plus()}选择文件</button>
+          <button class="btn" disabled=${!peers} onClick=${() => actions.pick('folder')}>${I.folder()}文件夹</button>
+          <button class="btn" disabled=${!peers} onClick=${actions.clipboard}>${I.paste()}剪贴板</button>
         </div>
       </div>
     </section>
@@ -85,7 +88,7 @@ export function Hub({ s, actions }) {
         <nav class="seg">${filters.map(([name], i) => html`<button class=${i === filter ? 'on' : ''} aria-pressed=${i === filter}
           onClick=${() => setFilter(i)}>${name}</button>`)}</nav>
       </div>
-      ${rows.length ? rows.slice(0, s.limit).map(it => html`<${Transfer} key=${it.key} it=${it} actions=${actions} />`)
+      ${rows.length ? rows.slice(0, s.limit).map(it => html`<${Transfer} key=${it.key} it=${it} actions=${actions} online=${online.has(it.peerId)} />`)
         : html`<div class="no-activity">${q ? I.search() : I.inbox()}
           <b>${q ? '没有匹配的记录' : filter ? '暂无此类传输' : '还没有传输记录'}</b>
           <span>${q ? '试试其他文件名、设备名或文字' : peers ? '选择左侧的设备，开始传文件或发消息' : '设备会自动出现在左侧，也可以用 IP 地址连接'}</span>

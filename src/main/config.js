@@ -8,7 +8,8 @@ const DEFAULT_PORT = 17790;
 
 const DEFAULT_PREFS = {
   autoClip: false,         // texts and pasted items go straight into the clipboard
-  receiveMode: 'ask',     // ask | auto | paused (direct LAN only)
+  confirmReceive: false,
+  lanPaused: false,
   autoUpdate: true,
   privateNotifications: true,
   notify: true,           // system notifications for things that arrive
@@ -52,13 +53,17 @@ class Config {
       }
     }
     const id = c.id || randomId(8);
+    // 1.2.0 persisted 'ask' even when the user never touched the setting.
+    // Preserve a pause independently, so resuming never resets the new switch.
+    const { receiveMode, ...savedPrefs } = c.prefs || {};
+    const prefs = { ...DEFAULT_PREFS, lanPaused: receiveMode === 'paused', ...savedPrefs };
     this.data = {
       id,
       name: c.name || (osLabel(process.platform) + ' · ' + id.slice(-4).toUpperCase()),
       saveDir: c.saveDir || path.join(this.downloads, 'LanXfer'),
       port: port || c.port || DEFAULT_PORT,
       knownAddrs: Array.isArray(c.knownAddrs) ? c.knownAddrs : [],
-      prefs: { ...DEFAULT_PREFS, ...(c.prefs || {}) },
+      prefs,
       relay: { ...DEFAULT_RELAY, ...(c.relay || {}) },
       devices: c.devices || {},      // id -> {name, os, lastSeen, alias}
       lastRead: c.lastRead || {},    // id -> ms

@@ -99,7 +99,7 @@ class Engine extends EventEmitter {
     return {
       app: 'lanxfer', proto: 1, id: this.config.get('id'), name: this.config.get('name'),
       os: process.platform, arch: process.arch, version: this.version, port: this.port,
-      ask: this.config.get('prefs').receiveMode === 'ask',
+      ask: this.config.get('prefs').confirmReceive,
       updates: this.updater ? this.updater.offers() : [],
     };
   }
@@ -137,7 +137,6 @@ class Engine extends EventEmitter {
     });
     this.remember(p);
     if (changed) this.emitMeta();
-    if (!wasOnline) this.kick(p.id);
   }
 
   onHttpHello(from, ip) {
@@ -146,13 +145,16 @@ class Engine extends EventEmitter {
 
   // markUnreachable takes a device off the LAN list right away when it stops answering.
   markUnreachable(id) {
-    const p = this.peers.get(id);
-    if (p && p.lanSeen) { p.lanSeen = 0; p.wasOnline = false; this.emitMeta(); }
+    this.goneLan(id);
   }
 
   goneLan(id) {
     const p = this.peers.get(id);
-    if (p && p.lanSeen) { p.lanSeen = 0; this.emitMeta(); }
+    if (p && p.lanSeen) {
+      p.lanSeen = 0;
+      if (!this.routeFor(id)) this.failQueued(id);
+      this.emitMeta();
+    }
   }
 
   // remember keeps a device in the list after it goes away.
@@ -185,7 +187,6 @@ class Engine extends EventEmitter {
       const p = this.peers.get(id);
       const d = devices[id] || {};
       const lan = this.lanOnline(p);
-      const viaRelay = !!(this.relay && this.relay.reachable(id));
       const relayFresh = !!(this.relay && this.relay.fresh(id));
       const lastSeen = Math.max(d.lastSeen || 0, (p && p.lanSeen) || 0, (p && p.relaySeen) || 0);
       if (!lan && !relayFresh && !withHistory.has(id) && now - lastSeen > 30 * 86400e3) continue;
@@ -198,8 +199,7 @@ class Engine extends EventEmitter {
         os: (p && p.os) || d.os || '',
         version: (p && p.version) || d.version || '',
         addr: lan ? p.addr : '',
-        route: lan ? 'lan' : relayFresh ? 'relay' : null,
-        relayMailbox: viaRelay,
+        route: this.routeFor(id),
         lastSeen,
       });
     }
@@ -257,25 +257,17 @@ class Engine extends EventEmitter {
     const p = this.peers.get(peerId);
     const rc = this.config.get('relay');
     const lan = this.lanOnline(p);
-    const rel = !!(this.relay && this.relay.reachable(peerId));
+    const rel = !!(this.relay && this.relay.fresh(peerId));
     const mode = rc.enabled && rc.target ? rc.mode : 'lan';
     if (mode === 'lan') return lan ? 'lan' : null;
     if (mode === 'relay') return rel ? 'relay' : null;
     return lan ? 'lan' : rel ? 'relay' : null;
   }
 
-  // kick starts whatever was waiting for this device.
-  kick(peerId) {
-    this.pump(peerId);
-    for (const it of this.history.items.values()) {
-      if (it.type === 'text' && it.dir === 'out' && it.state === 'waiting' && it.peerId === peerId) this.deliverText(it.key);
-    }
-  }
-
-  kickAll() {
-    const ids = new Set();
-    for (const it of this.history.items.values()) if (it.dir === 'out' && it.state === 'waiting') ids.add(it.peerId);
-    for (const id of ids) this.kick(id);
+  onlineTargets(ids) {
+    const targets = [...new Set(ids)].filter(id => id !== this.config.get('id') && this.routeFor(id));
+    if (!targets.length) throw new Error('对方已离线，未发送。请等对方上线后再试。');
+    return targets;
   }
 
   // ---------- items to the window ----------
@@ -348,8 +340,9 @@ class Engine extends EventEmitter {
     // devices that went quiet
     let changed = false;
     for (const p of this.peers.values()) {
-      const on = this.lanOnline(p);
-      if (p.wasOnline !== on) { p.wasOnline = on; changed = true; }
+      const route = this.routeFor(p.id);
+      if (p.lastRoute !== route) { p.lastRoute = route; changed = true; }
+      if (!route) this.failQueued(p.id);
     }
     if (changed) this.emitMeta();
     // incoming batches the sender abandoned
@@ -363,11 +356,11 @@ class Engine extends EventEmitter {
   // ---------- sending files ----------
   // sendPaths turns dropped or picked paths into batches: one per folder, one for all loose files.
   async sendPaths(peerIds, paths, opts = {}) {
+    const targets = this.onlineTargets(peerIds);
     const groups = await scanTop(paths);
     if (!groups.length) throw new Error('没有可以发送的文件');
     const keys = [];
-    for (const peerId of peerIds) {
-      if (peerId === this.config.get('id')) continue;
+    for (const peerId of this.onlineTargets(targets)) {
       for (const g of groups) keys.push(this.createOut(peerId, g, opts));
       this.pump(peerId);
     }
@@ -402,6 +395,18 @@ class Engine extends EventEmitter {
     return key;
   }
 
+  failQueued(peerId) {
+    const queue = this.queues.get(peerId);
+    if (!queue) return;
+    for (const key of queue.splice(0)) {
+      const item = this.history.get(key);
+      const rt = this.outRt.get(key);
+      if (item?.state !== 'waiting' || !rt) continue;
+      rt.cancelled = true;
+      this.finishOut(item, rt, 'error', '对方已离线，未发送');
+    }
+  }
+
   async pump(peerId) {
     if (this.pumping.has(peerId)) return;
     this.pumping.add(peerId);
@@ -415,46 +420,29 @@ class Engine extends EventEmitter {
         const rt = this.outRt.get(key);
         if (!rt) { q.shift(); continue; }
         await rt.ready.catch(() => {});
-        if (rt.cancelled) { q.shift(); continue; }
+        if (rt.cancelled) { if (q[0] === key) q.shift(); continue; }
         if (!rt.files.length && !rt.emptyDirs.length) {
           this.finishOut(item, rt, 'error', '这个文件夹是空的');
           q.shift();
           continue;
         }
+        q.shift();
         const route = this.routeFor(peerId);
         if (!route) {
-          const note = this.waitingNote(peerId);
-          if (item.note !== note) { item.note = note; this.touch(item); }
-          // Everything after it waits too.
-          for (const k of q) { const x = this.history.get(k); if (x && x.note !== note) { x.note = note; this.touch(x); } }
-          break;
+          this.finishOut(item, rt, 'error', '对方已离线，未发送');
+          continue;
         }
-        q.shift();
         try {
           if (route === 'lan') await this.lanSend(item, rt);
           else await this.relay.sendBatch(item, rt);
         } catch (e) {
           if (rt.cancelled) continue;
-          if (e.retryLater) { // the device went away before anything moved: wait for it again
-            if (item.route === 'lan') this.markUnreachable(peerId);
-            item.state = 'waiting'; item.note = this.waitingNote(peerId); item.speed = 0; item.doneBytes = 0; item.doneFiles = 0;
-            this.touch(item);
-            q.unshift(key);
-            break;
-          }
           this.finishOut(item, rt, 'error', e.message || String(e));
         }
       }
     } finally {
       this.pumping.delete(peerId);
     }
-  }
-
-  waitingNote(peerId) {
-    if (this.lanBlocked) return 'macOS 没有允许 XYZ LanXfer 访问本地网络，见左下角提示';
-    const rc = this.config.get('relay');
-    if (rc.enabled && rc.target && rc.mode !== 'lan' && this.relay && this.relay.status.state !== 'ok') return '等待连上中转服务器';
-    return '等待对方上线，上线后自动发送';
   }
 
   finishOut(item, rt, state, message, note) {
@@ -472,8 +460,19 @@ class Engine extends EventEmitter {
     this.touch(item);
   }
 
+  async checkLan(peerId) {
+    const peer = this.peers.get(peerId);
+    if (!this.lanOnline(peer)) throw new Error('对方已离线，未发送');
+    // Discovery can outlive a peer, and another device may have taken over its address.
+    const addr = peer.addr;
+    const info = await this.call(addr, 'GET', '/v1/info', undefined, { timeout: 3000 });
+    if (info.app !== 'lanxfer' || info.id !== peerId || !this.lanOnline(peer) || addr !== peer.addr) {
+      throw new Error('设备已离线或地址已变更，未发送');
+    }
+    return { addr, ask: info.ask };
+  }
+
   async lanSend(item, rt) {
-    const peer = this.peers.get(item.peerId);
     item.state = 'running';
     item.route = 'lan';
     item.note = '';
@@ -483,9 +482,13 @@ class Engine extends EventEmitter {
     item.doneFiles = 0;
     item.peerName = this.peerName(item.peerId);
     this.touch(item);
-    const addr = peer.addr;
-    item.stage = peer.ask ? 'confirming' : '';
+    let addr;
     try {
+      const target = await this.checkLan(item.peerId);
+      if (rt.cancelled) return;
+      addr = target.addr;
+      item.stage = target.ask ? 'confirming' : '';
+      this.touch(item);
       await this.call(addr, 'POST', '/v1/batch', {
         from: this.helloInfo(), id: item.id, name: item.name, kind: item.kind, bytes: item.bytes, clip: item.clip,
         files: rt.files.map((f) => ({ rel: f.rel, size: f.size, mtime: f.mtime })), emptyDirs: rt.emptyDirs,
@@ -493,7 +496,10 @@ class Engine extends EventEmitter {
       item.stage = '';
       this.touch(item);
     } catch (e) {
-      if (!e.status) throw Object.assign(new Error(netMessage(e)), { retryLater: true });
+      if (!e.status) {
+        this.markUnreachable(item.peerId);
+        throw new Error(netMessage(e));
+      }
       throw new Error(e.message);
     }
     const failed = [];
@@ -580,7 +586,7 @@ class Engine extends EventEmitter {
         item.state = 'cancelled';
         this.touch(item);
         const p = this.peers.get(item.peerId);
-        if (item.sending && p?.addr) requestJson(p.addr, 'POST', '/v1/batch/' + item.id + '/cancel', { from: this.helloInfo() }, { timeout: 4000 }).catch(() => {});
+        if (item.sending && item.route === 'lan' && p?.addr) requestJson(p.addr, 'POST', '/v1/batch/' + item.id + '/cancel', { from: this.helloInfo() }, { timeout: 4000 }).catch(() => {});
       }
       return;
     }
@@ -609,12 +615,12 @@ class Engine extends EventEmitter {
 
   async retry(key) {
     const item = this.history.get(key);
-    if (!item || item.dir !== 'out') return;
+    if (!item || item.dir !== 'out' || !['error', 'cancelled'].includes(item.state)) return;
+    this.onlineTargets([item.peerId]);
     if (item.type === 'text') {
-      item.state = 'waiting';
-      item.message = '';
-      this.touch(item);
-      return this.deliverText(key);
+      this.sendText([item.peerId], item.text);
+      this.removeItem(key);
+      return;
     }
     const paths = (item.paths || []).filter(U.exists);
     if (!paths.length) throw new Error('原来的文件已经不在了');
@@ -625,7 +631,7 @@ class Engine extends EventEmitter {
   // ---------- sending text ----------
   sendText(peerIds, text) {
     const keys = [];
-    for (const peerId of peerIds) {
+    for (const peerId of this.onlineTargets(peerIds)) {
       const id = U.randomId(8);
       const item = {
         key: 'out:' + id, id, type: 'text', dir: 'out', peerId, peerName: this.peerName(peerId), text: String(text),
@@ -643,21 +649,25 @@ class Engine extends EventEmitter {
     if (!item || item.state !== 'waiting' || item.sending) return;
     const route = this.routeFor(item.peerId);
     if (!route) {
-      const note = this.waitingNote(item.peerId);
-      if (item.note !== note) { item.note = note; this.touch(item); }
+      item.state = 'error';
+      item.message = '对方已离线，未发送';
+      this.touch(item);
       return;
     }
     item.sending = true;
+    item.route = route;
     try {
       if (route === 'lan') {
-        const p = this.peers.get(item.peerId);
-        await this.call(p.addr, 'POST', '/v1/text', { from: this.helloInfo(), id: item.id, text: item.text, time: item.time }, { timeout: 60000 });
+        const { addr } = await this.checkLan(item.peerId);
+        if (item.state === 'cancelled') return;
+        await this.call(addr, 'POST', '/v1/text', { from: this.helloInfo(), id: item.id, text: item.text, time: item.time }, { timeout: 60000 });
         if (item.state === 'cancelled') return;
         item.state = 'done';
         item.route = 'lan';
         item.note = '';
       } else {
         await this.relay.sendText(item);
+        if (item.state === 'cancelled') return;
         item.state = 'done';
         item.route = 'relay';
         item.stage = 'onRelay';
@@ -665,12 +675,10 @@ class Engine extends EventEmitter {
       }
     } catch (e) {
       if (item.state === 'cancelled') return;
-      if (e.status) { item.state = 'error'; item.message = e.message; }
-      else {
-        if (route === 'lan') this.markUnreachable(item.peerId);
-        item.note = this.routeFor(item.peerId) ? '发送失败，稍后自动重试' : this.waitingNote(item.peerId);
-        if (this.routeFor(item.peerId)) setTimeout(() => this.deliverText(key), 3000);
-      }
+      if (!e.status && route === 'lan') this.markUnreachable(item.peerId);
+      item.state = 'error';
+      item.note = '';
+      item.message = e.status ? e.message : netMessage(e);
     } finally {
       delete item.sending;
       this.touch(item);
@@ -678,6 +686,25 @@ class Engine extends EventEmitter {
   }
 
   // ---------- receiving ----------
+  async authorizeReceive({ body, remote, type, route, res }) {
+    const reject = (status, message) => { throw Object.assign(new Error(message), { status }); };
+    const paused = () => route === 'lan' && this.config.get('prefs').lanPaused;
+    if (paused()) reject(403, '对方暂停了局域网接收');
+    if (!this.config.get('prefs').confirmReceive) return;
+    if (this.prompting) reject(429, '对方正在确认另一个传输，请稍后重试');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 45000);
+    res?.once('close', () => controller.abort());
+    this.prompting = { id: body.id, remote, route, controller };
+    try {
+      const ok = await this.confirmReceive?.({ type, body, remote, signal: controller.signal });
+      if (!ok || controller.signal.aborted || paused()) reject(403, '对方未接受此次传输');
+    } finally {
+      clearTimeout(timer);
+      this.prompting = null;
+    }
+  }
+
   receiveDir(fromName) {
     const base = this.config.get('saveDir');
     return this.config.get('prefs').perDeviceFolder ? path.join(base, U.cleanName(fromName || '未知设备')) : base;

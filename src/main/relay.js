@@ -14,7 +14,7 @@ const U = require('./util');
 
 const SYNC_IDLE = 15000;
 const SYNC_BUSY = 4000;
-const FRESH_SECS = 120;
+const FRESH_SECS = 45; // allow two missed idle heartbeats
 
 class Relay {
   constructor(engine, { askpassDir } = {}) {
@@ -23,6 +23,8 @@ class Relay {
     this.status = { state: 'off', message: '', lastSync: 0, devices: 0 };
     this.devices = new Map();     // id -> {id, name, os, version, seen}
     this.serverNow = 0;
+    this.missed = new Map(); // last heartbeat that failed the preflight check
+    this.session = U.randomId(12);
     this.timer = null;
     this.syncing = null;
     this.busyUntil = 0;
@@ -42,6 +44,8 @@ class Relay {
 
   configChanged() {
     this.devices.clear();
+    this.missed.clear();
+    this.session = U.randomId(12);
     this.status = { state: this.active ? 'connecting' : 'off', message: '', lastSync: 0, devices: 0 };
     this.engine.emitMeta();
     this.schedule(50);
@@ -57,11 +61,66 @@ class Relay {
 
   busy() { this.busyUntil = Date.now() + 90000; }
 
-  reachable(id) { return this.active && this.status.state === 'ok' && this.devices.has(id); }
-
   fresh(id) {
     const d = this.devices.get(id);
-    return !!(d && this.active && this.status.state === 'ok' && this.serverNow - d.seen < FRESH_SECS);
+    if (!this.active || this.status.state !== 'ok' || !U.validId(d?.session)) return false;
+    // A stale device record must expire even if the next sync stalls.
+    const age = this.serverNow - d.seen + (Date.now() - this.status.lastSync) / 1000;
+    return age >= 0 && age < FRESH_SECS;
+  }
+
+  // Check the same receiver session before staging and before publishing the payload.
+  async destination(item) {
+    if (!this.fresh(item.peerId)) throw new Error('对方已离线，未发送');
+    const device = this.devices.get(item.peerId);
+    const { session } = device;
+    const check = [
+      `B=${this.base()}; TO=${U.shq(item.peerId)}; D="$B/box/$TO/"${U.shq(item.id)}`,
+      'online() {',
+      `  seen=$(grep -F ${U.shq('"session":"' + session + '"')} "$B/devices/$TO.json" | sed -n 's/.*"seen":\\([0-9]*\\)}$/\\1/p')`,
+      `  [ -n "$seen" ] && [ "$seen" -gt "$(($(date +%s) - ${FRESH_SECS}))" ] || exit 4`,
+      '}',
+      'online',
+    ].join('\n');
+    // A recent heartbeat can be the last one before a shutdown. Require another
+    // from this exact session before sending any filenames, data or text over SSH.
+    const probe = [
+      check,
+      'start=$(date +%s)',
+      'while [ "$seen" -le "$start" ]; do',
+      '  [ "$(date +%s)" -lt "$((start + 22))" ] || exit 4',
+      '  sleep 1',
+      '  online',
+      'done',
+    ].join('\n');
+    const cfg = this.cfg;
+    item.note = '正在检查对方是否在线';
+    this.engine.touch(item);
+    try {
+      await this.run(probe);
+    } catch (err) {
+      if (err.state === 'offline' && cfg === this.cfg) {
+        this.missed.set(item.peerId, device);
+        this.discardStale(this.devices, item.peerId);
+        this.engine.emitMeta();
+      }
+      throw err;
+    }
+    if (cfg !== this.cfg || !this.active) throw new Error('中转设置已变更，未发送');
+    const script = [
+      check,
+      `trap 'rm -rf "$D.part"' EXIT`,
+      'rm -rf "$D.part" && mkdir -p "$D.part" || exit 3',
+    ].join('\n');
+    return { script, session };
+  }
+
+  discardStale(devices, id) {
+    const d = devices.get(id);
+    const missed = this.missed.get(id);
+    if (!missed || !d) return;
+    if (d.session === missed.session && d.seen <= missed.seen) devices.delete(id);
+    else this.missed.delete(id);
   }
 
   // ---------- ssh ----------
@@ -129,7 +188,10 @@ class Relay {
   async doSync() {
     const e = this.engine;
     const me = e.config.get('id');
-    const dev = { id: me, name: e.config.get('name'), os: process.platform, version: e.version };
+    if (this.status.state !== 'ok' || Date.now() - this.status.lastSync >= FRESH_SECS * 1000) {
+      this.session = U.randomId(12);
+    }
+    const dev = { id: me, session: this.session, name: e.config.get('name'), os: process.platform, version: e.version };
     const json = JSON.stringify(dev);
     const prefix = json.slice(0, -1) + ',"seen":';
     const removals = [...this.ackRemovals];
@@ -137,7 +199,7 @@ class Relay {
       `B=${this.base()}; ME=${U.shq(me)}`,
       'mkdir -p "$B/devices" "$B/box/$ME" "$B/acks/$ME" || exit 3',
       'NOW=$(date +%s)',
-      `printf '%s%s}\\n' ${U.shq(prefix)} "$NOW" > "$B/devices/$ME.json"`,
+      `printf '%s%s}\\n' ${U.shq(prefix)} "$NOW" > "$B/devices/$ME.tmp" && mv "$B/devices/$ME.tmp" "$B/devices/$ME.json" || exit 3`,
       ...removals.map((id) => `rm -f "$B/acks/$ME/"${U.shq(id)}`),
       'echo "N $NOW"',
       'for f in "$B"/devices/*.json; do [ -f "$f" ] && printf \'D %s\\n\' "$(cat "$f")"; done',
@@ -156,6 +218,7 @@ class Relay {
       if (before !== err.state) { e.emitMeta(); e.emit('log', `relay ${err.state}: ${err.message}`); }
       return;
     }
+    if (dev.session !== this.session || !this.active) return;
     for (const id of removals) this.ackRemovals.delete(id);
     const devices = new Map();
     const boxes = [];
@@ -171,6 +234,7 @@ class Relay {
       } catch (_) { /* a half-written file; next time */ }
     }
     const now = Date.now();
+    for (const id of this.missed.keys()) this.discardStale(devices, id);
     this.devices = devices;
     for (const d of devices.values()) {
       let p = e.peers.get(d.id);
@@ -179,11 +243,11 @@ class Relay {
       p.relaySeen = now - Math.max(0, this.serverNow - d.seen) * 1000;
       if (this.serverNow - d.seen < FRESH_SECS) e.remember({ id: d.id, name: p.name || d.name, os: p.os || d.os, version: p.version || d.version });
     }
-    this.status = { state: 'ok', message: '', lastSync: now, devices: [...devices.values()].filter((d) => this.serverNow - d.seen < FRESH_SECS).length };
+    this.status = { state: 'ok', message: '', lastSync: now, devices: 0 };
+    this.status.devices = [...devices.keys()].filter(id => this.fresh(id)).length;
     for (const b of boxes) this.take(b);
     for (const [id, how] of acks) this.acked(id, how);
     e.emitMeta();
-    if (before !== 'ok') e.kickAll();
   }
 
   // ---------- receiving ----------
@@ -209,6 +273,16 @@ class Relay {
       while (this.queue.length) {
         const meta = this.queue.shift();
         try {
+          if (meta.session !== undefined && meta.session !== this.session) {
+            await this.finishRemote(meta, 'expired');
+            continue;
+          }
+          try {
+            await this.engine.authorizeReceive({ body: meta, type: meta.type, remote: 'SSH 中转', route: 'relay' });
+          } catch {
+            await this.finishRemote(meta, 'declined');
+            continue;
+          }
           if (meta.type === 'text') {
             await this.engine.incomingText({ from: meta.from, id: meta.id, text: meta.text, time: meta.time }, 'relay');
             await this.finishRemote(meta, 'ok');
@@ -325,7 +399,12 @@ class Relay {
     this.ackRemovals.add(id);
     const item = e.history.get('out:' + id);
     if (!item || item.stage === 'delivered') return;
-    if (how === 'cancelled') {
+    if (how === 'expired' || how === 'declined') {
+      item.state = 'error';
+      item.stage = '';
+      item.note = '';
+      item.message = how === 'expired' ? '对方已离线，未送达' : '对方未接受此次传输';
+    } else if (how === 'cancelled') {
       item.state = 'cancelled';
       item.stage = '';
       item.note = '对方取消了';
@@ -349,9 +428,11 @@ class Relay {
     item.doneFiles = 0;
     e.touch(item);
     this.busy();
-    const D = `B=${this.base()}; D="$B/box/"${U.shq(item.peerId)}/${U.shq(item.id)}`;
-    const script = `${D}; rm -rf "$D.part"; mkdir -p "$D.part" && tar -xf - -C "$D.part" && rm -rf "$D" && mv "$D.part" "$D"`;
-    const proc = this.spawnRemote(script);
+    const { script, session } = await this.destination(item);
+    if (rt.cancelled) return;
+    item.note = '';
+    e.touch(item);
+    const proc = this.spawnRemote(script + '\ntar -xf - -C "$D.part" && online && mv "$D.part" "$D"');
     rt.procs.add(proc);
     let err = '';
     proc.stderr.on('data', (c) => { err += c; });
@@ -364,7 +445,7 @@ class Relay {
     pack.pipe(proc.stdin);
     const failed = [];
     const meta = {
-      type: 'batch', id: item.id, from: { id: e.config.get('id'), name: e.config.get('name'), os: process.platform, version: e.version },
+      type: 'batch', session, id: item.id, from: { id: e.config.get('id'), name: e.config.get('name'), os: process.platform, version: e.version },
       kind: item.kind, name: item.name, bytes: item.bytes, fileCount: rt.files.length, clip: item.clip, time: item.time,
     };
     const packing = (async () => {
@@ -391,22 +472,17 @@ class Relay {
       try { proc.kill(); } catch (_) {}
       try { pack.destroy(); } catch (_) {}
       rt.procs.delete(proc);
-      if (rt.cancelled) {
-        this.run(`${D}; rm -rf "$D.part"`).catch(() => {});
-        return;
-      }
+      if (rt.cancelled) return;
       if (x.state === 'unreachable' || x.state === 'auth') {
-        // The server went away: wait for it instead of failing.
         this.status = { ...this.status, state: x.state, message: x.message };
         e.emitMeta();
-        x.retryLater = true;
       }
       throw x;
     }
     rt.procs.delete(proc);
     item.errors = failed.slice(0, 30);
     item.failedCount = failed.length;
-    const note = this.fresh(item.peerId) ? '已放到中转站，等对方取走' : '已放到中转站，对方上线后会自动取走';
+    const note = '正在等待对方取走';
     e.finishOut(item, rt, failed.length ? 'error' : 'done', failed.length ? `${failed.length} 个文件没发出去` : '', note);
     item.stage = 'onRelay';
     e.touch(item);
@@ -415,12 +491,14 @@ class Relay {
 
   async sendText(item) {
     const e = this.engine;
+    const { script, session } = await this.destination(item);
+    if (item.state === 'cancelled') return;
     const meta = {
-      type: 'text', id: item.id, from: { id: e.config.get('id'), name: e.config.get('name'), os: process.platform, version: e.version },
+      type: 'text', session, id: item.id, from: { id: e.config.get('id'), name: e.config.get('name'), os: process.platform, version: e.version },
       text: item.text, time: item.time,
     };
-    const D = `B=${this.base()}; D="$B/box/"${U.shq(item.peerId)}/${U.shq(item.id)}`;
-    await this.run(`${D}; mkdir -p "$D.part" && cat > "$D.part/meta.json" && mv "$D.part" "$D"`, { input: JSON.stringify(meta) });
+    await this.run(script + '\ncat > "$D.part/meta.json" && online && mv "$D.part" "$D"', { input: JSON.stringify(meta) });
+    if (item.state === 'cancelled') return this.withdraw(item);
     this.busy();
     this.sync();
   }
@@ -520,6 +598,7 @@ function classify(e, code, stderr = '') {
   if (/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/i.test(s)) {
     return Object.assign(new Error('服务器的身份和以前不一样（known_hosts 里的记录对不上）'), { state: 'error' });
   }
+  if (code === 4) return Object.assign(new Error('对方已离线，未发送'), { state: 'offline' });
   if (code === 3) return Object.assign(new Error('服务器上的目录不能写入'), { state: 'error' });
   const last = s.trim().split('\n').pop() || `ssh 退出码 ${code}`;
   return Object.assign(new Error(last.slice(0, 200)), { state: 'error' });

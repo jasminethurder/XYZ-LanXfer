@@ -18,7 +18,21 @@ function temp(t) {
   return dir;
 }
 
-test('direct transfers require consent before writing to disk or clipboard', async t => {
+test('upgrades default to automatic receipt, keep pauses and remember the new switch', t => {
+  const dataDir = temp(t);
+  for (const receiveMode of ['ask', 'auto', 'paused']) {
+    fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({ prefs: { receiveMode, autoClip: true } }));
+    const cfg = new Config({ dataDir });
+    assert.equal(cfg.get('prefs').confirmReceive, false);
+    assert.equal(cfg.get('prefs').lanPaused, receiveMode === 'paused');
+    assert.equal(cfg.get('prefs').autoClip, true);
+    cfg.data.prefs.confirmReceive = true;
+    cfg.saveNow();
+    assert.equal(new Config({ dataDir }).get('prefs').confirmReceive, true);
+  }
+});
+
+test('opt-in confirmation protects disk and clipboard, pause stays independent', async t => {
   const dataDir = temp(t);
   const config = new Config({ dataDir, downloads: dataDir });
   const history = new History(dataDir);
@@ -35,6 +49,9 @@ test('direct transfers require consent before writing to disk or clipboard', asy
   const from = { name: 'Sender', id: 'cafebabe', port: 17790 };
   const text = { from, id: 'abcd1234', text: 'sample' };
   const file = { from, id: 'aa11', files: [{ rel: 'demo.txt', size: 8 }] };
+  assert.equal(engine.helloInfo().ask, false);
+  config.data.prefs.confirmReceive = true;
+  assert.equal(engine.helloInfo().ask, true);
   let asked = 0;
   engine.confirmReceive = async ({ remote }) => { assert.equal(remote, '127.0.0.1'); ++asked; return false; };
   await assert.rejects(engine.call(addr, 'POST', '/v1/text', text), { status: 403 });
@@ -42,10 +59,10 @@ test('direct transfers require consent before writing to disk or clipboard', asy
   assert.equal(asked, 2);
   assert.deepEqual(history.list(), []);
   assert.equal(fs.existsSync(config.get('saveDir')), false);
-  config.data.prefs.receiveMode = 'paused';
+  config.data.prefs.lanPaused = true;
   await assert.rejects(engine.call(addr, 'POST', '/v1/text', text), { status: 403 });
   assert.equal(asked, 2);
-  config.data.prefs.receiveMode = 'ask';
+  config.data.prefs.lanPaused = false;
   engine.confirmReceive = async () => true;
   await engine.call(addr, 'POST', '/v1/text', text);
   assert.equal(history.list()[0].text, 'sample');

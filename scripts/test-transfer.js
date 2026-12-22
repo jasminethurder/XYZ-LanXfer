@@ -20,7 +20,6 @@ function makeEngine(name, port) {
   const config = new Config({ dataDir, downloads: path.join(root, name, 'Downloads'), port });
   config.data.name = name;
   config.data.prefs.autoClip = true;
-  config.data.prefs.receiveMode = 'auto';
   const history = new History(dataDir);
   const clips = [];
   const clipboard = { writeText: (t) => clips.push(['text', t]), writeFiles: (p) => clips.push(['files', p]) };
@@ -140,23 +139,47 @@ async function waitFor(fn, ms = 20000, what = 'condition') {
   assert.strictEqual(sha(got), sha(huge));
   console.log('✓ dropped connection resumes and the file is intact');
 
-  // offline device: the batch waits, then goes when the device is back
+  // Offline devices never get a pending send, even via group sends or explicit retries.
   const c = makeEngine('Gamma', 27810);
   await c.start();
   await a.addPeer('127.0.0.1:' + c.port);
   const cId = c.config.get('id');
   c.stop();
-  a.peers.get(cId).lanSeen = 0;
-  const k7 = await a.sendPaths([cId], [small]);
-  await sleep(500);
-  assert.strictEqual(a.history.get(k7[0]).state, 'waiting');
-  console.log('  waiting note:', a.history.get(k7[0]).note);
+  await sleep(250);
+  a.goneLan(cId);
+  const before = a.history.list().length;
+  await assert.rejects(a.sendPaths([cId], [small]), /离线/);
+  assert.throws(() => a.sendText([cId], 'offline'), /离线/);
+  assert.strictEqual(a.history.list().length, before);
+  const mixed = [...await a.sendPaths([cId, bId], [small]), ...a.sendText([cId, bId], 'online only')];
+  assert.strictEqual(mixed.length, 2);
+  await waitFor(() => mixed.every(k => a.history.get(k).peerId === bId && a.history.get(k).state === 'done'));
+
+  // Stale discovery should fail before posting a payload to a reused IP/port.
+  const peer = a.peers.get(cId);
+  const oldAddr = peer.addr;
+  peer.addr = '127.0.0.1:' + b.port;
+  peer.lanSeen = Date.now();
+  const [staleText] = a.sendText([cId], 'must never arrive');
+  await waitFor(() => a.history.get(staleText).state === 'error');
+  assert(!b.history.list().some(it => it.text === 'must never arrive'));
+  peer.addr = oldAddr;
+  peer.lanSeen = Date.now();
+  const [staleFile] = await a.sendPaths([cId], [small]);
+  await waitFor(() => a.history.get(staleFile).state === 'error');
+  await assert.rejects(a.retry(staleFile), /离线/);
+  await assert.rejects(a.retry(staleText), /离线/);
   const c2 = makeEngine('Gamma', 27810);
   c2.config.data.id = cId;
   await c2.start();
-  a.probeKnown();
-  await waitFor(() => a.history.get(k7[0]).state === 'done', 15000, 'queued send after device returns');
-  console.log('✓ queued batch goes out once the device is back');
+  await a.addPeer('127.0.0.1:' + c2.port);
+  await sleep(500);
+  assert.strictEqual(c2.history.list().length, 0);
+  assert.strictEqual(a.history.get(staleText).state, 'error');
+  assert.strictEqual(a.history.get(staleFile).state, 'error');
+  await a.retry(staleText);
+  await waitFor(() => c2.history.list().length === 1);
+  console.log('✓ offline sends refused, groups skip offline peers, only manual retry sends after reconnect');
 
   // history survives a restart
   a.history.saveNow();

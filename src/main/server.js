@@ -103,7 +103,6 @@ function readJson(req, limit = 4 << 20) {
   });
 }
 
-// Only the LAN entry points prompt. A relay is configured explicitly and drains its mailbox separately.
 async function authorize(engine, body, remote, type, res) {
   const { validId } = require('./util');
   const reject = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -114,21 +113,7 @@ async function authorize(engine, body, remote, type, res) {
     if (type === 'batch' && active.remote === remote) return;
     reject(409, '传输标识重复');
   }
-  const mode = engine.config.get('prefs').receiveMode;
-  if (mode === 'paused') reject(403, '对方暂停了局域网接收');
-  if (mode === 'auto') return;
-  if (engine.prompting) reject(429, '对方正在确认另一个传输，请稍后重试');
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 45000);
-  res.once('close', () => controller.abort());
-  engine.prompting = { id: body.id, remote, controller };
-  try {
-    const ok = await engine.confirmReceive?.({ type, body, remote, signal: controller.signal });
-    if (!ok || controller.signal.aborted || engine.config.get('prefs').receiveMode === 'paused') reject(403, '对方未接受此次传输');
-  } finally {
-    clearTimeout(timer);
-    engine.prompting = null;
-  }
+  await engine.authorizeReceive({ body, remote, type, route: 'lan', res });
 }
 
 module.exports = { createServer, send };

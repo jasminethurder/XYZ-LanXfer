@@ -57,14 +57,13 @@ const onlinePeers = () => store.peers.filter((p) => p.route);
 function targetsOf(view) {
   if (view === 'all') return onlinePeers();
   const p = peerById(view);
-  return p ? [p] : [];
+  return p?.route ? [p] : [];
 }
 const osIcon = (os) => (os === 'darwin' ? I.laptop : os === 'linux' ? I.linux : I.desktop);
 
 function peerSub(p) {
   if (p.route === 'lan') return `${F.osLabel(p.os)} · ${p.addr.replace(/:\d+$/, '')}`;
   if (p.route === 'relay') return `${F.osLabel(p.os)} · 经中转服务器在线`;
-  if (p.relayMailbox) return `离线 · 可以先放到中转站`;
   return `离线 · ${F.ago(p.lastSeen)}`;
 }
 
@@ -116,6 +115,8 @@ async function sendPaths(peerIds, paths, clip = false) {
 
 async function pick(mode) {
   const t = targetsOf(store.selected);
+  if (!t.length && store.selected) return toast('对方已离线，未发送。请上线后再试。');
+  if (!onlinePeers().length) return toast('当前没有在线设备');
   if (!t.length) {
     const paths = await call('pick', { mode }).catch(fail);
     if (paths && paths.length) openPicker({ paths });
@@ -129,6 +130,8 @@ const composerApi = { insert: null, focus: null };
 
 async function pasteSend(allowText) {
   const t = targetsOf(store.selected);
+  if (!t.length && store.selected) return toast('对方已离线，未发送。请上线后再试。');
+  if (!onlinePeers().length) return toast('当前没有在线设备');
   if (!t.length) {
     const got = await call('clipboard:read').catch(fail);
     if (!got) return;
@@ -237,6 +240,8 @@ window.addEventListener('drop', (e) => {
   }
   if (store.sheet) return;
   const t = targetsOf(store.selected);
+  if (!t.length && store.selected) return toast('对方已离线，未发送。请上线后再试。');
+  if (!onlinePeers().length) return toast('当前没有在线设备');
   if (!t.length) openPicker({ paths });
   else sendPaths(t.map((p) => p.id), paths);
 });
@@ -354,10 +359,13 @@ function Sidebar({ s }) {
         <button class="btn sm primary" onClick=${() => call('open:localNetwork')}>打开设置</button>
       </div>` : null}
     <${UpdateNotice} u=${s.update} />
-    <button class="receive-mode" onClick=${() => openSettings('receive')} title="更改局域网接收方式">
-      ${I.inbox()}<span class="grow">局域网接收</span>
-      <small>${s.prefs.receiveMode === 'paused' ? '已暂停' : s.prefs.receiveMode === 'auto' ? '自动接收' : '每次询问'}</small>${I.right()}
-    </button>
+    ${s.prefs.lanPaused ? html`<button class="receive-mode paused" onClick=${() => openSettings('receive')}>
+      ${I.inbox()}<span class="grow">局域网接收已暂停</span>${I.right()}
+    </button>` : html`<label class="receive-mode" title="关闭时自动接收文件和文字，请仅在可信网络使用">
+      ${I.inbox()}<span class="grow">接收前确认</span>
+      <span class="switch"><input type="checkbox" role="switch" checked=${s.prefs.confirmReceive}
+        onChange=${e => savePrefs({ confirmReceive: e.currentTarget.checked })} /><i></i></span>
+    </label>`}
     <div class="side-foot">
       <button class="me" title="本机设置" onClick=${() => openSettings('general')}>
         <${Avatar} p=${self} />
@@ -397,7 +405,7 @@ const DevRow = memo(({ p, sel, unread, busy, offline }) => {
   const menu = async (e) => {
     e.preventDefault();
     const id = await nativeMenu([
-      { id: 'send', label: '发送文件…' },
+      ...(offline ? [] : [{ id: 'send', label: '发送文件…' }]),
       { id: 'rename', label: '重命名…' },
       { type: 'separator' },
       { id: 'clear', label: '清空聊天记录' },
@@ -454,7 +462,7 @@ function Header({ s, view, peer, list }) {
       <div class="head-sub"><i class=${'status-dot ' + (dot === 'lan' ? 'ok' : '')} style=${dot === 'relay' ? 'background:var(--violet)' : ''}></i>
         ${peer.route === 'lan' ? `局域网直连 · ${peer.addr.replace(/:\d+$/, '')} · ${F.osLabel(peer.os)}`
           : peer.route === 'relay' ? `经中转服务器 · ${F.osLabel(peer.os)}`
-          : peer.relayMailbox ? '离线 · 发送的内容会先放到中转站' : `离线 · 上次在线 ${F.ago(peer.lastSeen)}`}</div></div>`;
+          : `离线 · 上次在线 ${F.ago(peer.lastSeen)}`}</div></div>`;
   } else {
     who = html`<div><div class="head-name home-title">传输中心</div></div>`;
   }
@@ -559,9 +567,10 @@ function Thread({ s, view, peer, list }) {
   for (const it of shown) {
     const d = new Date(it.time).toDateString();
     if (d !== day) { day = d; rows.push(html`<div class="day" key=${'d' + d}>${F.dayLabel(it.time)}</div>`); }
+    const online = !!peerById(it.peerId)?.route;
     rows.push(it.type === 'text'
-      ? html`<${TextRow} key=${it.key} it=${it} showPeer=${showPeer} flash=${s.flash === it.key} />`
-      : html`<${FileRow} key=${it.key} it=${it} showPeer=${showPeer} flash=${s.flash === it.key} />`);
+      ? html`<${TextRow} key=${it.key} it=${it} online=${online} showPeer=${showPeer} flash=${s.flash === it.key} />`
+      : html`<${FileRow} key=${it.key} it=${it} online=${online} showPeer=${showPeer} flash=${s.flash === it.key} />`);
   }
   return html`<div class="thread scroll" ref=${scroller} onScroll=${onScroll}>
     <div class="thread-inner" ref=${inner}>${rows}</div>
@@ -588,12 +597,14 @@ const hubActions = {
 
 function EmptyThread({ view, peer }) {
   const name = view === 'all' ? '所有在线设备' : peer ? peer.name : '对方';
-  const off = peer && !peer.route;
+  if (peer && !peer.route) return html`<div class="empty">
+    <div class="hero">${I.wifi()}</div>
+    <h2>${name} 已离线</h2><p>请等对方上线后再发送。</p>
+  </div>`;
   return html`<div class="empty">
     <div class="hero">${I.upload()}</div>
     <h2>把文件拖到这里，发给 ${name}</h2>
     <p>文件、文件夹都可以。复制了文件或截图？按 <kbd>${MOD}V</kbd> 直接发送。<br />文字在下面输入，按 Enter 发送。</p>
-    ${off ? html`<p class="faint" style="margin-top:8px">${peer.relayMailbox ? '它现在不在线，发送的内容会先放到中转站，等它上线后自动取走。' : '它现在不在线，发送的内容会排队，等它上线后自动送达。'}</p>` : null}
     <div class="acts">
       <button class="btn" onClick=${() => pick('files')}>${I.clip()}选择文件</button>
       ${!IS_MAC ? html`<button class="btn" onClick=${() => pick('folder')}>${I.folder()}选择文件夹</button>` : null}
@@ -614,7 +625,7 @@ function metaLine(it, showPeer, extra = []) {
   </div>`;
 }
 
-const TextRow = memo(({ it, showPeer, flash }) => {
+const TextRow = memo(({ it, online, showPeer, flash }) => {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     await call('copyText', it.text);
@@ -626,7 +637,7 @@ const TextRow = memo(({ it, showPeer, flash }) => {
     if (sel) return; // let the normal copy menu work on a selection
     e.preventDefault();
     const items = [{ id: 'copy', label: '复制文字' }, { id: 'forward', label: '转发给其他设备…' }];
-    if (it.dir === 'out' && (it.state === 'error' || it.state === 'cancelled')) items.push({ id: 'retry', label: '重新发送' });
+    if (online && it.dir === 'out' && (it.state === 'error' || it.state === 'cancelled')) items.push({ id: 'retry', label: '重新发送' });
     if (it.state === 'waiting') items.push({ id: 'cancel', label: '取消发送' });
     items.push({ type: 'separator' }, { id: 'remove', label: '从记录中删除' });
     const id = await nativeMenu(items);
@@ -649,7 +660,7 @@ const TextRow = memo(({ it, showPeer, flash }) => {
           : html`<a href=${p.url} onClick=${(e) => { e.preventDefault(); call('openExternal', p.url); }}>${p.url}</a>`))}
         <div class="bubble-tools">
           <button class="icon-btn" title=${copied ? '已复制' : '复制'} onClick=${copy}>${copied ? I.check() : I.copy()}</button>
-          ${it.dir === 'out' && it.state === 'error' ? html`<button class="icon-btn" title="重新发送" onClick=${() => call('item:retry', it.key).catch(fail)}>${I.retry()}</button>` : null}
+          ${online && it.dir === 'out' && it.state === 'error' ? html`<button class="icon-btn" title="重新发送" onClick=${() => call('item:retry', it.key).catch(fail)}>${I.retry()}</button>` : null}
         </div>
       </div>
     </div>
@@ -673,7 +684,7 @@ function statusOf(it) {
   return { pct, line, out, multi };
 }
 
-const FileRow = memo(({ it, showPeer, flash }) => {
+const FileRow = memo(({ it, online, showPeer, flash }) => {
   const [noThumb, setNoThumb] = useState(false);
   const [showErr, setShowErr] = useState(false);
   const { pct, line, out, multi } = statusOf(it);
@@ -710,7 +721,7 @@ const FileRow = memo(({ it, showPeer, flash }) => {
       items.push({ type: 'separator' });
     }
     if (active || it.stage === 'onRelay') items.push({ id: 'cancel', label: it.stage === 'onRelay' ? '从中转站撤回' : '取消' });
-    if (out && (it.state === 'error' || it.state === 'cancelled')) items.push({ id: 'retry', label: '重新发送' });
+    if (online && out && (it.state === 'error' || it.state === 'cancelled')) items.push({ id: 'retry', label: '重新发送' });
     items.push({ id: 'remove', label: '从记录中删除' });
     act(await nativeMenu(items));
   };
@@ -725,7 +736,7 @@ const FileRow = memo(({ it, showPeer, flash }) => {
   let state = null;
   let buttons = [];
   if (it.state === 'running') {
-    state = html`<span class="state">${relay ? (out ? '正在上传到中转站…' : '正在从中转站取…') : out ? '正在发送…' : '正在接收…'}</span>`;
+    state = html`<span class="state">${relay ? (out ? it.note || '正在上传到中转站…' : '正在从中转站取…') : out ? '正在发送…' : '正在接收…'}</span>`;
     buttons.push(html`<button class="btn sm" onClick=${() => act('cancel')}>取消</button>`);
   } else if (it.state === 'waiting') {
     state = html`<span class="state">等待中</span>`;
@@ -746,11 +757,11 @@ const FileRow = memo(({ it, showPeer, flash }) => {
   } else if (it.state === 'error') {
     state = html`<span class="state err">${I.alert()}<span>${it.message || '失败'}</span></span>`;
     if (it.errors && it.errors.length) buttons.push(html`<button class="btn sm ghost" onClick=${() => setShowErr(!showErr)}>${showErr ? '收起' : '详情'}</button>`);
-    if (out) buttons.push(html`<button class="btn sm" onClick=${() => act('retry')}>${I.retry()}重试</button>`);
-    else if (it.doneFiles > 0) buttons.push(html`<button class="btn sm" onClick=${() => act('open')}>打开</button>`);
+    if (online && out) buttons.push(html`<button class="btn sm" onClick=${() => act('retry')}>${I.retry()}重试</button>`);
+    else if (!out && it.doneFiles > 0) buttons.push(html`<button class="btn sm" onClick=${() => act('open')}>打开</button>`);
   } else if (it.state === 'cancelled') {
     state = html`<span class="state">${it.note || '已取消'}</span>`;
-    if (out) buttons.push(html`<button class="btn sm" onClick=${() => act('retry')}>重新发送</button>`);
+    if (online && out) buttons.push(html`<button class="btn sm" onClick=${() => act('retry')}>重新发送</button>`);
   }
 
   const sub = [F.fmtSize(it.bytes), multi && it.fileCount ? `${it.fileCount} 个文件` : '', it.kind === 'file' && t.ext ? t.ext.toUpperCase() : ''].filter(Boolean).join(' · ');
@@ -819,15 +830,16 @@ function Composer({ view, peer, targets }) {
     setText('');
     drafts.delete(view);
     stickToBottom = true;
-    try { await call('send:text', { peerIds: targets.map((p) => p.id), text: t }); } catch (e) { setText(t); fail(e); }
+    try { await call('send:text', { peerIds: targets.map((p) => p.id), text: t }); }
+    catch (e) { drafts.set(view, t); setText(t); fail(e); }
   };
   const name = view === 'all' ? `${targets.length} 台设备` : peer ? peer.name : '';
   let hint = `${MOD}V 粘贴文件或截图 · Enter 发送，Shift+Enter 换行`;
-  if (peer && !peer.route) hint = peer.relayMailbox ? '对方离线：会先放到中转站' : '对方离线：上线后自动送达';
+  if (off) hint = '离线时不会排队或自动补发';
   return html`<footer class="composer">
     <div class=${'compose' + (off ? ' off' : '')}>
       <textarea ref=${ta} class="composer-input" rows="1" value=${text} disabled=${off}
-        placeholder=${off ? '现在没有在线的设备' : `发消息给 ${name}…`}
+        placeholder=${off ? '对方已离线，请上线后再发送' : `发消息给 ${name}…`}
         onInput=${(e) => { setText(e.currentTarget.value); drafts.set(view, e.currentTarget.value); }}
         onKeyDown=${(e) => {
           if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); }
@@ -848,9 +860,9 @@ function DropOverlay({ view, peer, targets }) {
   let title;
   let sub;
   if (!view) { title = '松开，选择发给谁'; sub = '文件和文件夹都可以'; }
-  else if (!targets.length) { title = '现在没有在线的设备'; sub = ''; }
+  else if (!targets.length) { title = '对方已离线'; sub = '松开不会发送'; }
   else if (view === 'all') { title = `松开，同时发给 ${targets.length} 台设备`; sub = targets.map((p) => p.name).join('、'); }
-  else { title = `松开，发给 ${peer.name}`; sub = peer.route ? '文件和文件夹都可以' : '对方离线，会在它上线后送达'; }
+  else { title = `松开，发给 ${peer.name}`; sub = '文件和文件夹都可以'; }
   return html`<div class="drop"><div class=${'drop-box' + (view && !targets.length ? ' off' : '')}>
     <div class="hero">${I.upload()}</div><h3>${title}</h3><p>${sub}</p>
   </div></div>`;
@@ -966,11 +978,11 @@ function RenameSheet({ peer }) {
 function PickSheet({ s, sheet }) {
   const paths = sheet.paths || [];
   const text = sheet.text;
-  const peers = s.peers;
+  const peers = s.peers.filter(p => p.route);
   const [sel, setSel] = useState(() => {
-    const first = (store.selected && store.selected !== 'all' && peerById(store.selected) && store.selected)
-      || (s.lastTarget && peerById(s.lastTarget) && s.lastTarget)
-      || (onlinePeers().length === 1 ? onlinePeers()[0].id : null);
+    const first = peers.find(p => p.id === store.selected)?.id
+      || peers.find(p => p.id === s.lastTarget)?.id
+      || (peers.length === 1 ? peers[0].id : null);
     return new Set(first ? [first] : []);
   });
   const toggle = (id) => {
@@ -978,8 +990,8 @@ function PickSheet({ s, sheet }) {
     if (n.has(id)) n.delete(id); else n.add(id);
     setSel(n);
   };
+  const ids = peers.filter(p => sel.has(p.id)).map(p => p.id);
   const go = async () => {
-    const ids = [...sel];
     if (!ids.length) return;
     closeSheet();
     if (text) {
@@ -1004,11 +1016,11 @@ function PickSheet({ s, sheet }) {
           <span class="check">${I.check()}</span>
           <${Avatar} p=${p} dot=${dotOf(p)} />
           <span class="dev-text"><span class="dev-name"><span>${p.name}</span></span><span class="dev-sub">${peerSub(p)}</span></span>
-        </button>`) : html`<p class="hint">还没有发现其他设备。</p>`}
+        </button>`) : html`<p class="hint">当前没有在线设备，请在对方电脑上打开 XYZ LanXfer。</p>`}
     </div>
     <div class="sheet-foot">
       <button class="btn" onClick=${closeSheet}>取消</button>
-      <button class="btn primary" disabled=${!sel.size} onClick=${go}>${I.send()}发送${sel.size > 1 ? `给 ${sel.size} 台设备` : ''}</button>
+      <button class="btn primary" disabled=${!ids.length} onClick=${go}>${I.send()}发送${ids.length > 1 ? `给 ${ids.length} 台设备` : ''}</button>
     </div>
   </div>`;
 }
@@ -1018,7 +1030,7 @@ function WelcomeSheet({ s, migrated }) {
   const points = [
     [I.wifi, '自动发现', '同一个网络里打开了 XYZ LanXfer 的电脑会自动出现在左边。'],
     [I.upload, '拖进来就发', '文件、文件夹、截图都行，大文件断线后会自动续传。'],
-    [I.bell, '收到就提醒', '收到文件时系统会通知，点一下直接跳到那条记录。'],
+    [I.inbox, '默认自动接收', '请仅在可信网络使用。需要逐次确认时，打开左下角的「接收前确认」。'],
     [I.server, '不在一个网络也能传', '设置一台 SSH 服务器做中转，在不同网络之间互传。'],
   ];
   return html`<div class="sheet">
@@ -1048,8 +1060,8 @@ async function savePrefs(patch) {
   try { await call('settings:prefs', patch); } catch (e) { fail(e); }
 }
 
-function Toggle({ s, k, disabled }) {
-  return html`<label class="switch"><input type="checkbox" checked=${!!s.prefs[k]} disabled=${disabled}
+function Toggle({ s, k, disabled, label }) {
+  return html`<label class="switch"><input type="checkbox" role="switch" aria-label=${label} checked=${!!s.prefs[k]} disabled=${disabled}
     onChange=${(e) => savePrefs({ [k]: e.currentTarget.checked })} /><i></i></label>`;
 }
 
@@ -1111,14 +1123,14 @@ function ReceivePage({ s }) {
   };
   const ips = s.self.ips;
   return html`
-    <h3>局域网接收</h3>
+    <h3>接收方式</h3>
     <div class="group">
-      <${Row} title="收到新请求时">
-        <div class="seg">${[['ask', '每次询问'], ['auto', '自动接收'], ['paused', '暂停']].map(([v, l]) => html`<button
-          class=${s.prefs.receiveMode === v ? 'on' : ''} onClick=${() => savePrefs({ receiveMode: v })}>${l}</button>`)}</div>
-      <//>
+      <${Row} title="接收前确认" sub="默认自动接收文件和文字。开启后，每次接收都需要你点「接收」，超时会拒绝。">
+        <${Toggle} s=${s} k="confirmReceive" label="接收前确认" /><//>
+      <${Row} title="暂停局域网接收" sub="拒绝新的直连请求。正在进行的传输和 SSH 中转不受影响。">
+        <${Toggle} s=${s} k="lanPaused" label="暂停局域网接收" /><//>
     </div>
-    <p class="hint">直连使用明文 HTTP，设备名由对方提供。仅在可信网络开启自动接收。暂停不会中断已有任务，SSH 中转由「中转服务器」单独控制。</p>
+    <p class="hint">直连使用明文 HTTP，同一网络中的其他设备也能向你发送内容。请仅在可信网络使用自动接收。</p>
     <h3>保存位置</h3>
     <div class="group">
       <div class="item"><div class="item-text"><div class="item-title">接收文件夹</div><div class="path" style="margin-top:3px">${s.self.saveDir}</div></div>
@@ -1186,11 +1198,11 @@ function RelayPage({ s }) {
     try { await call('relay:setup', pw); setPw(''); toast('免密登录设置好了'); } catch (x) { setPwErr(x.message); } finally { setBusy(false); }
   };
   let pill = ['未启用', ''];
-  let msg = '不在同一个网络的设备，可以借一台 SSH 服务器互传：文件先放到服务器上，对方上线后会自动取走。';
+  let msg = '不在同一个网络时，可以通过 SSH 服务器互传。两端都需在线并升级到 1.2.1 或更高版本。';
   if (c.enabled && c.mode === 'lan') { pill = ['只用局域网', '']; msg = '现在是「只用局域网」，文件不会经过服务器。'; }
   else if (c.enabled && c.target) {
     if (st.state === 'ok') { pill = ['已连接', 'ok']; msg = `上次同步：${F.ago(st.lastSync)}。经中转能联系到 ${st.devices} 台设备。` + (c.mode === 'relay' ? '现在是「只用中转」，所有文件都会经过服务器。' : '同一网络里的设备仍然直接传。'); }
-    else if (st.state === 'unreachable') { pill = ['连不上', 'warn']; msg = '连不上中转服务器，可能 VPN 没有连接。连上后会自动重试，要发的文件先在本机排队。'; }
+    else if (st.state === 'unreachable') { pill = ['连不上', 'warn']; msg = '连不上中转服务器，请检查网络或 VPN。恢复连接后请重新发送。'; }
     else if (st.state === 'auth') { pill = ['需要设置', 'err']; msg = '服务器还不认识这台电脑。输入一次服务器密码，XYZ LanXfer 会自动设置免密登录，以后就不用再输了。'; }
     else if (st.state === 'error') { pill = ['出错了', 'err']; msg = '出错了：' + st.message; }
     else { pill = ['连接中…', '']; msg = '正在连接中转服务器…'; }

@@ -1,7 +1,7 @@
 {
   "name": "lanxfer",
   "productName": "XYZ LanXfer",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Mac 和 Windows 之间的局域网文件与剪贴板互传",
   "main": "src/main/main.js",
   "author": "jasminethurder",

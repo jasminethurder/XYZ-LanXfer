@@ -39,8 +39,10 @@
 }
 .hub-link svg, .receive-mode svg { width: 18px; }
 .hub-link small { font-weight: 450; opacity: .8; }
-.receive-mode { flex: none; width: auto; height: 38px; margin: 4px 12px 10px; color: var(--text-2); font-size: 12px; font-weight: 500; gap: 7px; }
-.receive-mode small { font-size: inherit; }
+.receive-mode { flex: none; width: auto; height: 38px; margin: 4px 12px 10px; font-size: 13px; color: var(--text); font-weight: 500; gap: 7px; }
+.receive-mode, .receive-mode input { cursor: pointer; }
+.receive-mode.paused { color: var(--text-2); }
+.switch input:focus-visible + i { outline: 2px solid var(--accent); outline-offset: 3px; }
 .receive-mode svg:last-child { width: 13px; }
 .hub-link:hover, .receive-mode:hover { background: var(--fill-2); }
 .hub-link.sel { background: var(--accent); box-shadow: 0 3px 8px #1f64eb22,inset 0 1px #ffffff23; color: white; }

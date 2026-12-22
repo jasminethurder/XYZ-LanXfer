@@ -699,7 +699,6 @@ function ipc() {
     config.set('relay', next);
     engine.relay.configChanged();
     engine.discovery && engine.discovery.burst();
-    engine.kickAll();
     return next;
   });
   h('relay:sync', () => engine.relay.sync());
@@ -759,8 +758,8 @@ function setSaveDir(p) {
 
 function applyPrefs(patch = config.get('prefs')) {
   const prefs = config.get('prefs');
-  if ('receiveMode' in patch) {
-    if (prefs.receiveMode === 'paused') engine.prompting?.controller.abort();
+  if ('confirmReceive' in patch || 'lanPaused' in patch) {
+    if (prefs.lanPaused && engine.prompting?.route === 'lan') engine.prompting.controller.abort();
     engine.discovery?.burst();
   }
   if ('theme' in patch) {
@@ -795,8 +794,8 @@ app.whenReady().then(async () => {
     if (signal.aborted || quitting) return false;
     const label = value => String(value || '').replace(/[\x00-\x1f\u202a-\u202e\u2066-\u2069]/g, '').slice(0, 100);
     const what = type === 'text' ? '一条文字' :
-      label(body.name || '文件') + ' · ' + body.files.length + ' 个文件 · ' +
-      U.fmtSize(body.files.reduce((sum, f) => sum + f.size, 0));
+      label(body.name || '文件') + ' · ' + (body.files?.length ?? Number(body.fileCount)) + ' 个文件 · ' +
+      U.fmtSize(body.files?.reduce((sum, f) => sum + f.size, 0) ?? Number(body.bytes));
     showWindow();
     const { response } = await dialog.showMessageBox(win, {
       type: 'question', message: '接收来自「' + label(body.from.name || '未知设备') + '」的内容？',
