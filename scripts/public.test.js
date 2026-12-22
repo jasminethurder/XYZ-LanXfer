@@ -118,3 +118,12 @@ for (const platform of ['darwin-arm64', 'darwin-x64', 'win32-x64']) {
     assert.deepEqual(u.offers(), [{ p: platform, v: version }]);
   });
 }
+
+test('GitHub downloads only follow HTTPS redirects to permitted hosts', () => {
+  const { allowedURL } = require('../src/main/releases');
+  assert.equal(allowedURL(REPO), true);
+  assert.equal(allowedURL('https://release-assets.githubusercontent.com/file'), true);
+  for (const url of ['http://github.com/', 'https://github.com.example.org/', 'https://user@github.com/', 'https://github.com:444/']) {
+    assert.equal(allowedURL(url), false);
+  }
+});

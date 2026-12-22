@@ -1,6 +1,6 @@
 'use strict';
 // GitHub and LAN offers use the same Ed25519 trust root.
-const { githubFetch, readFeed, assetURL, installerName, MAX_INSTALLER, isVersion } = require('./releases');
+const { readFeed, assetURL, installerName, MAX_INSTALLER, isVersion } = require('./releases');
 const { Transform } = require('node:stream');
 const fs = require('fs');
 const fsp = fs.promises;
@@ -25,7 +25,7 @@ function verify(publicKey, platform, version, sha256, sig) {
 }
 
 class Updater extends EventEmitter {
-  constructor({ engine, dir, version, platform, publicKey, install, request = githubFetch }) {
+  constructor({ engine, dir, version, platform, publicKey, install, request }) {
     super();
     this.engine = engine;
     this.dir = dir;
@@ -89,7 +89,7 @@ class Updater extends EventEmitter {
   }
 
   async check() {
-    if (this.checking || ['downloading', 'installing'].includes(this.status.state)) return;
+    if (!this.request || this.checking || ['downloading', 'installing'].includes(this.status.state)) return;
     this.checking = true;
     this.checkError = '';
     this.setStatus({ state: 'idle', message: '' });

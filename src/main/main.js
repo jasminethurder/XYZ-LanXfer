@@ -809,6 +809,7 @@ app.whenReady().then(async () => {
   engine.updater = new Updater({
     engine, dir: path.join(app.getPath('userData'), 'updates'), version: VERSION,
     publicKey: require('./update-key'), install: installUpdate,
+    request: require('./releases').githubClient(require('electron').session),
   });
   engine.updater.on('status', (st) => { onUpdateStatus(st); updateTrayMenu(); });
 

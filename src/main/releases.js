@@ -19,23 +19,26 @@ function assetURL(platform, version) {
   return REPO + '/releases/download/v' + version + '/' + installerName(platform, version);
 }
 
-// Keep the upstream URL fixed. Only follow HTTPS redirects to GitHub asset hosts.
-async function githubFetch(url, options) {
-  for (let i = 0; i < 5; i++) {
-    const res = await fetch(url, { ...options, redirect: 'manual' });
+// Use a dedicated, memory-only Chromium session for the system proxy. Apply
+// the same allowlist to the initial URL and every redirect before connecting.
+function allowedURL(url) {
+  const u = new URL(url);
+  return u.protocol === 'https:' && !u.port && !u.username && !u.password &&
+    (u.hostname === 'github.com' || u.hostname.endsWith('.githubusercontent.com'));
+}
+
+function githubClient(session) {
+  const client = session.fromPartition('lanxfer-updates', { cache: false });
+  client.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
+    callback({ cancel: !allowedURL(details.url) });
+  });
+  return async (url, options) => {
+    if (!allowedURL(url)) throw new Error('更新地址不受信任');
+    const res = await client.fetch(url, { ...options, credentials: 'omit', redirect: 'follow' });
     if (res.status === 200) return res;
     await res.body?.cancel();
-    if (![301, 302, 303, 307, 308].includes(res.status) || !res.headers.has('location')) {
-      throw new Error('GitHub 返回 HTTP ' + res.status);
-    }
-    const next = new URL(res.headers.get('location'), url);
-    if (next.protocol !== 'https:' || next.port || next.username || next.password ||
-        !(next.hostname === 'github.com' || next.hostname.endsWith('.githubusercontent.com'))) {
-      throw new Error('更新地址不受信任');
-    }
-    url = next.href;
-  }
-  throw new Error('更新地址重定向过多');
+    throw new Error('GitHub 返回 HTTP ' + res.status);
+  };
 }
 
 async function readFeed(request) {
@@ -50,4 +53,4 @@ async function readFeed(request) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-module.exports = { REPO, MAX_INSTALLER, installerName, isVersion, assetURL, githubFetch, readFeed };
+module.exports = { REPO, MAX_INSTALLER, installerName, isVersion, assetURL, allowedURL, githubClient, readFeed };
