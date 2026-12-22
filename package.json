@@ -1,0 +1,154 @@
+{
+  "name": "lanxfer",
+  "productName": "XYZ LanXfer",
+  "version": "1.2.0",
+  "description": "Mac 和 Windows 之间的局域网文件与剪贴板互传",
+  "main": "src/main/main.js",
+  "author": "jasminethurder",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev",
+    "icons": "electron scripts/make-icons.js",
+    "test": "node scripts/test-transfer.js && node scripts/test-relay.js && node scripts/test-update.js && node --test scripts/*.test.js",
+    "dist:mac": "electron-builder --mac --publish never",
+    "dist:win": "electron-builder --win --publish never",
+    "dist": "electron-builder --mac --win --publish never",
+    "release": "node scripts/release.js",
+    "release:lan": "node scripts/release-local.js",
+    "keygen": "node scripts/keygen.js",
+    "preview": "electron scripts/preview.js"
+  },
+  "dependencies": {
+    "htm": "^3.1.1",
+    "preact": "^10.29.8",
+    "tar-stream": "^3.2.2"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "app.lanxfer.desktop",
+    "productName": "XYZ LanXfer",
+    "copyright": "Copyright © 2026 jasminethurder",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "asar": true,
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.icns",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "minimumSystemVersion": "13.0",
+      "extendInfo": {
+        "NSLocalNetworkUsageDescription": "XYZ LanXfer 要访问局域网，才能发现同一网络里的其他设备并互传文件。",
+        "NSDownloadsFolderUsageDescription": "XYZ LanXfer 默认把收到的文件放在「下载/LanXfer」文件夹里。",
+        "LSMultipleInstancesProhibited": true,
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "任何文件",
+            "CFBundleTypeRole": "Viewer",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": [
+              "public.item",
+              "public.data",
+              "public.content",
+              "public.folder",
+              "public.directory"
+            ]
+          }
+        ]
+      },
+      "artifactName": "XYZ-LanXfer-${version}-${arch}.${ext}"
+    },
+    "dmg": {
+      "title": "XYZ LanXfer ${version}",
+      "background": "build/background.tiff",
+      "iconSize": 96,
+      "window": {
+        "width": 540,
+        "height": 380
+      },
+      "contents": [
+        {
+          "x": 150,
+          "y": 210,
+          "type": "file"
+        },
+        {
+          "x": 390,
+          "y": 210,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon-win.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "XYZ LanXfer",
+      "runAfterFinish": true,
+      "include": "build/installer.nsh",
+      "artifactName": "XYZ-LanXfer-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "XYZ-LanXfer-${version}-portable.${ext}"
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Network",
+      "icon": "build/icon-win.png"
+    },
+    "afterSign": "build/sign-mac.js",
+    "afterPack": "build/patch-uuid.js"
+  },
+  "repository": "https://github.com/jasminethurder/XYZ-LanXfer.git",
+  "overrides": {
+    "minimatch@>=7": "11.0.21",
+    "semver@>=7": "7.8.6",
+    "plist": "5.0.1",
+    "tar": "8.1.12",
+    "cross-spawn": "7.1.2"
+  }
+}
